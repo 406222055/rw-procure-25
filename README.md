@@ -87,19 +87,21 @@ $env:PORT=5195; node server.js
 ```
                      提交申请
                         ↓
-                 quote_pending ←───────────┐
-                        │   追加报价       │
-                        ↓                  │
-    重新选报价 → pending_approval          │ 追加报价
-                        │                  │
-           ┌────────────┴────────────┐     │
-           │                         │     │
-           ↓ 审批通过                ↓ 审批驳回
-   分级审批条件满足 → ordered      rejected
-           │              │           │
-           │              │ 登记异常   │ 追加报价
-           │              ↓           │
-           │         exception        │
+                 quote_pending ←───────────────┐
+                        │   追加报价             │
+                        ↓                        │
+               pending_approval          ┌──────┘
+                        │  重新选报价    │ 追加报价
+           ┌────────────┴────────────┐  │ (rejected → quote_pending)
+           │                         │  │
+           ↓ 审批通过                ↓  │
+   分级审批条件满足 → ordered     rejected
+           │              │       ↑    │
+           │              │       │    │ 重新选定已有报价
+           │              │       │    │ (rejected → pending_approval)
+           │              │ 登记异常    │
+           │              ↓            │
+           │         exception         │
            │                          │
            ↓ 收货                     │
    partially_received ────┐           │
@@ -111,8 +113,10 @@ $env:PORT=5195; node server.js
            ↓                          │
        exception                      │
                                       │
-                                      └──────────┘
+                                      └───────────────────┘
 ```
+
+> **注意**：以上为正常业务路径。异常状态（`exception`）的前端入口限制与服务端实际允许路径存在差异，详见第七节。
 
 ### 三、各状态合法前置条件与跃迁操作
 
@@ -128,19 +132,25 @@ $env:PORT=5195; node server.js
 
 ### 四、状态回退场景
 
-系统存在 **3 种状态回退** 机制，是理解完整链路的关键：
+系统存在 **4 种状态回退** 机制，是理解完整链路的关键：
 
 1. **追加报价导致回退**
    - 在 `pending_approval` 或 `rejected` 状态下追加报价，状态被强制重置为 `quote_pending`
    - 代码：[server.js L324](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L324-L324)
-   - 这也是驳回后"复活"的唯一途径
+   - 这也是驳回后"复活"的途径之一
 
-2. **重新选定报价导致回退**
-   - 重新选定报价会**清空该申请所有已有审批记录**，状态回到 `pending_approval`
-   - 代码：[server.js L349](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L349-L349)
+2. **重新选定已有报价导致回退**
+   - 在 `rejected` 状态下重新选定已有报价，状态直接回到 `pending_approval`
+   - 选定报价会**清空该申请所有已有审批记录**（包括那条驳回记录）
+   - 代码：[server.js L346-L349](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L346-L349)
+   - 服务端 `select-quote` 接口不校验前置状态
+
+3. **审批中重新选报价导致回退**
+   - 在 `pending_approval` 状态下重新选定报价，状态保持 `pending_approval` 但所有审批记录被清空
+   - 相当于审批进度被重置，需要重新走审批流程
    - 前端限制：已生成采购单（`request.orderId` 存在）时禁用选定按钮
 
-3. **同角色重复审批覆盖**
+4. **同角色重复审批覆盖**
    - 同一角色（部门负责人/财务审核）对同一申请重复审批时，会**删除之前同角色的审批记录**后插入新记录
    - 代码：[server.js L375](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L375-L375)
    - 数据库约束：`uq_approval_role (request_id, role)` 保证单条记录
@@ -186,32 +196,93 @@ order.receivedQuantity + 当前收货数量 === order.quantity
 
 ### 七、异常登记对主申请状态的影响
 
-异常登记在 `POST /api/orders/:id/exception` 中处理，是理解状态锁定的核心：
+异常登记在 `POST /api/orders/:id/exception` 中处理。需要特别注意**前端入口限制**与**服务端实际允许路径**的差异。
 
-**影响范围**：
-1. **状态联动**：登记异常后，`order.status` 和 `request.status` **同时**被设置为 `exception`
+#### 7.1 登记异常的触发与状态联动
+
+1. **无前置状态限制**：任何状态的采购单都可以登记异常，包括 `ordered`、`partially_received`、`received`
+   - 服务端 `exception` 接口只校验订单是否存在，不校验订单状态
+   - 代码：[server.js L446-L478](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L446-L478)
+
+2. **状态双向联动**：登记异常后，`order.status` 和 `request.status` **同时**被设置为 `exception`
    - 代码：[server.js L469-L473](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L469-L473)
 
-2. **无前置状态限制**：任何状态的采购单都可以登记异常，包括 `ordered`、`partially_received`、`received`
+3. **异常可叠加登记**：同一采购单可以登记多条异常记录，每次登记都会刷新状态为 `exception`
+   - 已处于 `exception` 状态的订单再次登记异常，状态不变但会新增一条 `exceptions` 记录
 
-3. **操作锁定**：
-   - 异常状态下无法继续收货（收货要求 `ordered` 或 `partially_received`）
-   - 异常状态下无法追加报价（报价要求 `quote_pending`、`pending_approval`、`rejected`）
-   - 系统未提供"关闭异常"或"异常解决"的接口
+#### 7.2 前端入口限制（用户可见的操作边界）
 
-4. **终态属性**：`exception` 是事实上的**锁定终态**，一旦进入无法恢复
+前端根据状态控制各操作表单的显示与隐藏：
+
+| 操作 | `exception` 状态下是否显示 | 判断依据 | 代码位置 |
+|------|---------------------------|----------|----------|
+| 追加报价 | 否 | `canQuote` 状态白名单 | [app.js L213](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/frontend/app.js#L213-L213) |
+| 选定报价 | 否 | `request.orderId` 存在时按钮禁用 | [app.js L199](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/frontend/app.js#L199-L199) |
+| 审批操作 | 否 | `canApprove` 仅 `pending_approval` | [app.js L261](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/frontend/app.js#L261-L261) |
+| 登记收货 | 否 | `canReceive` 仅 `ordered` / `partially_received` | [app.js L307](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/frontend/app.js#L307-L307) |
+| 登记异常 | 是 | 始终显示异常登记表单 | [app.js L335-L340](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/frontend/app.js#L335-L340) |
+
+#### 7.3 服务端实际允许路径（接口级边界）
+
+服务端各接口对 `exception` 状态的校验情况：
+
+| 操作 | `exception` 状态下是否允许 | 校验位置 | 说明 |
+|------|---------------------------|----------|------|
+| 追加报价 | 否 | [server.js L295](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L295-L295) | 状态白名单不含 `exception`，返回 409 |
+| 选定报价 | **是** | — | 服务端 `select-quote` 接口**不校验状态**，只要报价存在即可选定 |
+| 审批操作 | 否 | [server.js L364](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L364-L364) | 仅 `pending_approval` 允许，返回 409 |
+| 登记收货 | 否 | [server.js L406](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L406-L406) | 仅 `ordered` / `partially_received` 允许，返回 409 |
+| 登记异常 | 是 | — | 不校验状态，可重复登记 |
+
+> **关键发现**：选定报价接口在服务端**未做状态校验**。理论上，即使申请处于 `exception` 状态，只要它有报价且有 `orderId`，直接调用接口可将状态拉回 `pending_approval`。
+> 但在实际业务中，`exception` 状态必然伴随 `orderId` 存在，此时即使回到 `pending_approval`，旧的 `orderId` 仍然保留，审批通过后 `createOrderIfReady` 会因已有订单而跳过生成新单。
+
+#### 7.4 异常状态的实际影响范围总结
+
+从业务视角看，异常登记对主申请的影响包括：
+
+1. **状态标记**：主申请和采购单同步打上 `exception` 标签，前端以红色高亮显示
+2. **收货锁定**：无法继续登记收货，需异常解决后才能恢复（但系统未提供恢复接口）
+3. **报价锁定**：无法追加新的供应商报价
+4. **统计维度**：计入"未关闭异常"看板指标
+5. **不可自动恢复**：系统没有"关闭异常"或"异常解决"接口，`exception` 是事实上的单向终态
+6. **数据保留**：已有的收货记录、审批记录、采购单信息均保留，不会因异常而被清除
 
 ### 八、驳回后的状态锁定与复活
 
-**驳回锁定逻辑**：
+#### 8.1 驳回锁定逻辑
+
 - 审批驳回后状态变为 `rejected`
 - `rejected` 状态下**不能直接审批**（审批接口要求状态为 `pending_approval`）
 - 代码：[server.js L364-L366](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L364-L366)
+- `rejected` 状态下通常没有 `orderId`（因为驳回发生在审批阶段，尚未生成采购单）
 
-**复活途径**：
+#### 8.2 复活途径一：追加报价
+
 - `rejected` 状态下**允许追加报价**（报价接口的白名单包含 `rejected`）
-- 追加报价后状态重置为 `quote_pending`，流程重新开始
+- 追加报价后状态重置为 `quote_pending`，流程从报价阶段重新开始
 - 代码：[server.js L295](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L295-L295)
+- 前端：`canQuote` 白名单包含 `rejected`，所以追加报价表单在驳回状态下可见
+  - 代码：[app.js L213](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/frontend/app.js#L213-L213)
+
+#### 8.3 复活途径二：重新选定已有报价
+
+- `rejected` 状态下，如果已有报价记录，可以**直接重新选定报价**回到 `pending_approval`
+- 选定报价会**清空该申请所有已有审批记录**（包括那条驳回记录）
+- 代码：[server.js L346-L349](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/backend/server.js#L346-L349)
+- 服务端 `select-quote` 接口**不校验前置状态**，只要报价存在即可选定
+- 前端：由于 `rejected` 状态下 `orderId` 通常为空，"选定报价"按钮保持可用
+  - 代码：[app.js L199](file:///d:/project/work/work-r/rw-procure-代码理解-25/rw-procure-代码理解-25/frontend/app.js#L199-L199)
+
+#### 8.4 两条复活途径的区别
+
+| 维度 | 追加报价 | 重新选定已有报价 |
+|------|----------|----------------|
+| 目标状态 | `quote_pending` | `pending_approval` |
+| 流程位置 | 回到报价阶段 | 直接进入审批阶段 |
+| 是否需要新报价 | 是，需新增一条报价 | 否，使用已有报价 |
+| 审批记录处理 | 保留（但状态变化后审批失效） | 清空全部审批记录 |
+| 前端入口 | 追加报价表单 | 报价卡片上的"选定报价"按钮 |
 
 ### 九、数据写入点汇总
 
@@ -229,8 +300,8 @@ order.receivedQuantity + 当前收货数量 === order.quantity
 
 ### 十、终态总结
 
-| 终态 | 是否可恢复 | 恢复途径 | 说明 |
-|------|------------|----------|------|
-| `received` | 否 | - | 正常完成，可登记异常转入 `exception` |
-| `exception` | 否 | - | 锁定终态，无恢复接口 |
-| `rejected` | 是 | 追加报价 → `quote_pending` | 伪终态，可通过追加报价复活 |
+| 终态 | 类型 | 是否可恢复 | 恢复途径 | 说明 |
+|------|------|------------|----------|------|
+| `received` | 正常终态 | 否 | - | 正常完成，可登记异常转入 `exception` |
+| `exception` | 锁定终态 | 否（业务视角） | - | 服务端选定报价接口理论上可改写，但前端无入口且有旧订单残留问题，业务上视为锁定终态 |
+| `rejected` | 伪终态（可复活） | 是 | 1. 追加报价 → `quote_pending`<br>2. 重新选定已有报价 → `pending_approval` | 两条复活路径，详见第八节 |
